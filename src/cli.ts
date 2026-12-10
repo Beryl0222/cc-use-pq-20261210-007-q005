@@ -11,7 +11,7 @@ const commands: Record<string, string[]> = {
   issue: [...core, "cutoff", "end", "output"],
   verify: [...core, "report"],
   changes: ["before", "after"],
-  trace: ["report", "sources", "ticket"],
+  trace: ["report", "sources", "ticket", "shift", "outlet", "serial", "tag", "bag"],
   signoff: ["report", "receipts", "output"],
 };
 
@@ -20,7 +20,7 @@ const help = [
   "desk issue --rules FILE --sources FILE --cutoff MINUTE --end MINUTE --output FILE [--width BYTES] [--sweep FILE]",
   "desk verify --rules FILE --sources FILE --report FILE [--width BYTES] [--sweep FILE]",
   "desk changes --before FILE --after FILE",
-  "desk trace --report FILE --sources FILE --ticket ID",
+  "desk trace --report FILE --sources FILE --ticket ID [--shift SHIFT] [--outlet OUTLET] [--serial SERIAL] [--tag HASH] [--bag BAGID]",
   "desk signoff --report FILE --receipts FILE [--output FILE]",
 ].join("\n");
 
@@ -49,7 +49,13 @@ async function main(args: string[]) {
   const values = argumentsFor(name, rest);
   if (name === "changes") return compare(use(values, "before"), use(values, "after"));
   if (name === "trace") {
-    return trace(use(values, "report"), use(values, "sources"), identifier(values.ticket, "ticket"));
+    return trace(use(values, "report"), use(values, "sources"), identifier(values.ticket, "ticket"), {
+      ...(values.shift ? { shift: values.shift } : {}),
+      ...(values.outlet ? { outlet: values.outlet } : {}),
+      ...(values.serial ? { serial: values.serial } : {}),
+      ...(values.tag ? { tag: values.tag } : {}),
+      ...(values.bag ? { bagId: values.bag } : {}),
+    });
   }
   if (name === "signoff") return signoff(use(values, "report"), use(values, "receipts"), values.output);
   const input: TaskInput = {

@@ -24,8 +24,9 @@ export async function collect(inputs: TaskInput, cutoff: number, end: number) {
   const arrivals = material(contract, streams, cutoff);
   const state = ledger(arrivals.events);
   const sweeps = scans === undefined ? [] : readSweeps(scans, contract);
-  const { floor, known } = reconcileFloor(sweeps, state.parcels, cutoff);
-  const load = dispatch(contract, state.parcels, cutoff, end, known);
+  const { floor, known, byBag } = reconcileFloor(sweeps, state.parcels, cutoff);
+  const floorByBag = byBag.size ? byBag : known;
+  const load = dispatch(contract, state.parcels, cutoff, end, floorByBag);
   return {
     schema: "trip-dispatch/1" as const,
     exercise: contract.exercise,
@@ -42,7 +43,7 @@ export async function collect(inputs: TaskInput, cutoff: number, end: number) {
     receipts: arrivals.encounters,
     sweepDigest: signature(sweeps),
     floor,
-    handover: handover(load.decisions, known),
+    handover: handover(load.decisions, floorByBag),
     changes: state.decisions,
     ...load,
   };
@@ -71,7 +72,7 @@ function checkReport(input: unknown) {
   }
   const report = row as unknown as Report;
   table(report.sources, entry => identifier(entry.label, "issued source"), "issued source");
-  table(report.decisions, entry => identifier(entry.ticket, "issued ticket"), "issued ticket");
+  table(report.decisions, entry => entry.bagId || identifier(entry.ticket, "issued ticket"), "issued bag");
   return report;
 }
 

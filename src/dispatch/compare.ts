@@ -5,6 +5,7 @@ import type { Decision } from "./manifest.js";
 function target(row?: Decision) {
   if (!row) return null;
   return {
+    bagId: row.bagId || row.ticket, ticket: row.ticket, shift: row.shift ?? "",
     where: row.at, destination: row.destination,
     outcome: row.outcome, vehicle: row.vehicle ?? null, slot: row.cabinetSlot ?? null, stage: row.currentStage,
   };
@@ -14,19 +15,24 @@ function evidenceChange(a: Decision, b: Decision) {
   return signature(a.evidence) !== signature(b.evidence);
 }
 
+function bagKey(row: Decision) {
+  return row.bagId || row.ticket;
+}
+
 function tickets(older: Report, later: Report) {
-  const first = table(older.decisions, row => row.ticket, "ticket");
-  const second = table(later.decisions, row => row.ticket, "ticket");
+  const first = table(older.decisions, bagKey, "issued bag");
+  const second = table(later.decisions, bagKey, "issued bag");
   const keys = [...new Set([...first.keys(), ...second.keys()])].sort(sorted);
-  return keys.flatMap(ticket => {
-    const before = first.get(ticket);
-    const after = second.get(ticket);
+  return keys.flatMap(key => {
+    const before = first.get(key);
+    const after = second.get(key);
     const old = target(before);
     const now = target(after);
     if (before && after && signature(old) === signature(now) && !evidenceChange(before, after)) return [];
     const reason = !before ? "appeared" : !after ? "removed" :
       signature(old) !== signature(now) ? "assignment" : "evidence";
-    return [{ ticket, reason, before: old, after: now }];
+    return [{ bagId: key, ticket: after?.ticket ?? before?.ticket ?? key,
+      shift: after?.shift ?? before?.shift ?? "", reason, before: old, after: now }];
   });
 }
 

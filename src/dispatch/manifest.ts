@@ -18,6 +18,12 @@ export interface Offer {
 
 export interface Decision {
   ticket: string;
+  /** Original-tag composite identity; equal to ticket only for display. */
+  bagId: string;
+  shift: string;
+  originOutlet: string;
+  serial: string;
+  tagHash: string;
   group: string;
   at: string;
   destination: string;
@@ -81,16 +87,25 @@ class Garage {
       vehicle: row.coach.id, from: row.coach.from, destination: row.coach.destination,
       depart: row.coach.depart, totalMass: row.mass, limit: row.coach.limit,
       freeBags: row.coach.maxBags - row.parcels.length, tickets: row.parcels.map(parcel => parcel.ticket),
+      bags: row.parcels.map(parcel => ({ bagId: parcel.bagId, ticket: parcel.ticket,
+        shift: parcel.shift, originOutlet: parcel.originOutlet, serial: parcel.serial })),
     }));
   }
 }
 
+interface CabinetInfo {
+  slotLimit: number;
+  occupied: string[];
+  occupants: { slot: number; bagId: string; ticket: string; shift: string }[];
+  outside: string[];
+}
+
 class Cabinets {
-  private readonly cabinets = new Map<string, { slotLimit: number; occupied: string[]; outside: string[] }>();
+  private readonly cabinets = new Map<string, CabinetInfo>();
 
   constructor(contract: Contract) {
     for (const [station, rule] of contract.stations) {
-      this.cabinets.set(station, { slotLimit: rule.slots, occupied: [], outside: [] });
+      this.cabinets.set(station, { slotLimit: rule.slots, occupied: [], occupants: [], outside: [] });
     }
   }
 
@@ -101,13 +116,16 @@ class Cabinets {
       station.outside.push(parcel.ticket);
       return { outcome: "overflow" as const };
     }
+    const slot = station.occupied.length + 1;
     station.occupied.push(parcel.ticket);
-    return { outcome: "cabinet" as const, cabinetSlot: station.occupied.length };
+    station.occupants.push({ slot, bagId: parcel.bagId, ticket: parcel.ticket, shift: parcel.shift });
+    return { outcome: "cabinet" as const, cabinetSlot: slot };
   }
 
   summary() {
     return [...this.cabinets].sort(([a], [b]) => sorted(a, b)).map(([station, info]) => ({
-      station, occupied: info.occupied, overflow: info.outside, remaining: info.slotLimit - info.occupied.length,
+      station, occupied: info.occupied, occupants: info.occupants, overflow: info.outside,
+      remaining: info.slotLimit - info.occupied.length,
     }));
   }
 }
@@ -118,7 +136,9 @@ export function dispatch(contract: Contract, parcels: readonly Parcel[], cutoff:
   const decisions: Decision[] = [];
   for (const parcel of parcels.slice().sort(priority)) {
     const core = {
-      ticket: parcel.ticket, group: parcel.group, at: parcel.station, destination: parcel.destination,
+      ticket: parcel.ticket, bagId: parcel.bagId, shift: parcel.shift,
+      originOutlet: parcel.originOutlet, serial: parcel.serial, tagHash: parcel.tagHash,
+      group: parcel.group, at: parcel.station, destination: parcel.destination,
       mass: parcel.mass, currentStage: parcel.stage, evidence: parcel.history,
     };
     if (parcel.stage === "void") {
@@ -129,9 +149,12 @@ export function dispatch(contract: Contract, parcels: readonly Parcel[], cutoff:
       decisions.push({ ...core, ...cabinets.keep(parcel), offers: [], reason: "awaiting safe handover" });
       continue;
     }
-    const checked = floor.get(parcel.ticket);
+    const checked = floor.get(parcel.bagId) ?? floor.get(parcel.ticket);
     if (checked && checked.state !== "matches") {
-      decisions.push({ ...core, ...cabinets.keep(parcel), offers: [], reason: "floor discrepancy: " + checked.state });
+      decisions.push({ ...core, ...cabinets.keep(parcel), offers: [],
+        reason: checked.state === "ambiguous"
+          ? "floor evidence needs shift supplementation"
+          : "floor discrepancy: " + checked.state });
       continue;
     }
     const proposal = garage.suggestion(parcel, cutoff);

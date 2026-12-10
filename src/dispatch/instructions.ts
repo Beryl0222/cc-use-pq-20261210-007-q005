@@ -3,9 +3,12 @@ import type { Physical } from "./sweep.js";
 import { sorted } from "../custody/shape.js";
 
 type Action = "escort" | "reweigh" | "locate" | "compare_tags" |
-  "independent_check" | "repeat_count" | "restore_receipt" | "wait_vehicle" | "secure_overflow";
+  "independent_check" | "repeat_count" | "restore_receipt" | "wait_vehicle" | "secure_overflow" |
+  "supplement_evidence";
 interface Assistance {
   ticket: string;
+  bagId?: string;
+  shift?: string;
   action: Action;
   station: string;
   note: string;
@@ -20,12 +23,14 @@ const sweepException: Record<Exclude<Physical["state"], "matches">, { action: Ac
   multiple: { action: "compare_tags", urgency: 10, note: "more than one physical bag claims the same ticket" },
   self_checked: { action: "independent_check", urgency: 40, note: "obtain confirmation from a different recovered desk" },
   scan_predates: { action: "repeat_count", urgency: 40, note: "latest tally predates the current custody action" },
+  ambiguous: { action: "supplement_evidence", urgency: 25,
+    note: "same label number was issued by multiple shifts; the number-only count cannot name the bag's issuing shift—obtain the shift and original tag basis instead of choosing by time" },
 };
 
 function advise(row: Decision, evidence: Physical | undefined): Assistance[] {
   if (row.outcome === "load" || row.outcome === "removed") return [];
   const urgent = row.outcome === "overflow";
-  const common = { ticket: row.ticket, station: row.at };
+  const common = { ticket: row.ticket, bagId: row.bagId, shift: row.shift, station: row.at };
   const todo: Assistance[] = [];
   if (urgent) {
     todo.push({ ...common, action: "secure_overflow", note: "ordinary cabinet space is exhausted", urgency: 5,
@@ -48,9 +53,9 @@ function advise(row: Decision, evidence: Physical | undefined): Assistance[] {
 }
 
 export function handover(rows: readonly Decision[], physical: Map<string, Physical>) {
-  const items = rows.flatMap(row => advise(row, physical.get(row.ticket)))
+  const items = rows.flatMap(row => advise(row, physical.get(row.bagId) ?? physical.get(row.ticket)))
     .sort((a, b) => a.urgency - b.urgency || sorted(a.station, b.station) || sorted(a.ticket, b.ticket) ||
-      sorted(a.action, b.action));
+      sorted(a.bagId ?? "", b.bagId ?? "") || sorted(a.action, b.action));
   const desks = new Map<string, { station: string; count: number; top: number }>();
   for (const step of items) {
     const desk = desks.get(step.station) ?? { station: step.station, count: 0, top: step.urgency };

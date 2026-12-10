@@ -1,9 +1,17 @@
 import type { Citation } from "../intake/frame.js";
 import type { Event } from "../intake/records.js";
+import { compareBagIdentity, identityOf, type BagIdentity } from "./identity.js";
 import { sorted } from "./shape.js";
 
 export interface Parcel {
   ticket: string;
+  /** Composite identity of the original tag document (outlet/shift/serial). */
+  bagId: string;
+  /** Issuing shift of the original paper tag (label numbering restarts here). */
+  shift: string;
+  originOutlet: string;
+  serial: string;
+  tagHash: string;
   mass: number;
   group: string;
   station: string;
@@ -24,11 +32,19 @@ interface Outcome {
   citation: Citation;
   outcome: "accepted" | "refused" | "unresolved";
   detail: string;
+  /** Root bag this action was chained to; absent only when no tag exists. */
+  bagId?: string;
+  shift?: string;
 }
 
-function first(event: Extract<Event, { kind: "tag" }>): Parcel {
+type TagEvent = Extract<Event, { kind: "tag" }>;
+type ChildEvent = Exclude<Event, { kind: "tag" }>;
+
+function first(event: TagEvent, identity: BagIdentity): Parcel {
   return {
-    ticket: event.ticket, mass: event.mass, group: event.group,
+    ticket: event.ticket, bagId: identity.bagId, shift: identity.shift,
+    originOutlet: identity.outlet, serial: identity.serial, tagHash: identity.tagHash,
+    mass: event.mass, group: event.group,
     station: event.station, destination: event.destination, begun: event.tick,
     changed: event.tick, witnessed: event.seen,
     stage: event.edition === "manual" ? "manual" : "accepted",
@@ -36,7 +52,7 @@ function first(event: Extract<Event, { kind: "tag" }>): Parcel {
   };
 }
 
-function finish(parcel: Parcel, event: Exclude<Event, { kind: "tag" }>): Parcel | string {
+function finish(parcel: Parcel, event: ChildEvent): Parcel | string {
   if (parcel.station !== event.station) return "action at different station";
   if (parcel.stage === "void") return "ticket already void";
   if (event.tick < parcel.changed || event.seen < parcel.witnessed) return "predecessor arrived after action";
@@ -65,9 +81,10 @@ function finish(parcel: Parcel, event: Exclude<Event, { kind: "tag" }>): Parcel 
     witnessed: event.seen, last: event.citation, lastOutlet: event.outlet };
 }
 
-function report(event: Event, outcome: Outcome["outcome"], detail: string): Outcome {
+function report(event: Event, outcome: Outcome["outcome"], detail: string,
+  identity?: BagIdentity): Outcome {
   return { ticket: event.ticket, action: event.kind, at: event.tick, citation: event.citation,
-    outcome, detail };
+    outcome, detail, ...(identity ? { bagId: identity.bagId, shift: identity.shift } : {}) };
 }
 
 function eventOrder(a: Event, b: Event) {
@@ -75,53 +92,94 @@ function eventOrder(a: Event, b: Event) {
     sorted(a.citation.source, b.citation.source) || a.citation.begin - b.citation.begin;
 }
 
-function interpret(batch: Event[]) {
-  const events = batch.slice().sort(eventOrder);
-  const decisions: Outcome[] = [];
-  const tags = events.filter((event): event is Extract<Event, { kind: "tag" }> => event.kind === "tag");
-  if (tags.length !== 1) {
-    for (const event of events) {
-      decisions.push(report(event, "unresolved", tags.length ? "multiple tags identify this ticket" : "original tag absent"));
-    }
-    return { decisions };
-  }
-  let parcel = first(tags[0]);
-  decisions.push(report(tags[0], "accepted", parcel.stage));
-  const children = new Map<string, Exclude<Event, { kind: "tag" }>[]>();
-  for (const event of events) {
+interface RootResolution {
+  parcel: Parcel;
+  decisions: Outcome[];
+  touched: Set<ChildEvent>;
+}
+
+/**
+ * Walk the exact `previous`-hash chain starting at one original tag. The
+ * chain (not the bare printed number) is the authority for which physical
+ * bag an action belongs to, so repeated label numbers in later shifts never
+ * merge two boxes.
+ */
+function resolveRoot(tag: TagEvent, ordered: Event[], claimed: ReadonlySet<ChildEvent> = new Set()): RootResolution {
+  const identity = identityOf(tag);
+  let parcel = first(tag, identity);
+  const decisions: Outcome[] = [report(tag, "accepted", parcel.stage, identity)];
+  const children = new Map<string, ChildEvent[]>();
+  for (const event of ordered) {
     if (event.kind === "tag") continue;
     const rows = children.get(event.previous) ?? [];
     rows.push(event);
     children.set(event.previous, rows);
   }
-  const visited = new Set<Event>();
+  const visited = new Set<ChildEvent>();
+  const touched = new Set<ChildEvent>();
   while (true) {
-    const rows = children.get(parcel.last.hash) ?? [];
+    const rows = (children.get(parcel.last.hash) ?? []).filter(row => !claimed.has(row));
     if (!rows.length || rows.every(row => visited.has(row))) break;
-    const viable: { event: Exclude<Event, { kind: "tag" }>; updated: Parcel }[] = [];
+    const viable: { event: ChildEvent; updated: Parcel }[] = [];
     for (const event of rows) {
       if (visited.has(event)) continue;
       visited.add(event);
+      touched.add(event);
       const updated = finish(parcel, event);
-      if (typeof updated === "string") decisions.push(report(event, "refused", updated));
+      if (typeof updated === "string") decisions.push(report(event, "refused", updated, identity));
       else viable.push({ event, updated });
     }
     if (viable.length !== 1) {
-      for (const item of viable) decisions.push(report(item.event, "unresolved", "competing successors"));
+      for (const item of viable) {
+        decisions.push(report(item.event, "unresolved", "competing successors", identity));
+      }
       if (viable.length) parcel = { ...parcel, stage: "held" };
       break;
     }
     const chosen = viable[0];
     parcel = chosen.updated;
     parcel.history.push(chosen.event.citation);
-    decisions.push(report(chosen.event, "accepted", parcel.stage));
+    decisions.push(report(chosen.event, "accepted", parcel.stage, identity));
+  }
+  return { parcel, decisions, touched };
+}
+
+function interpretGroup(group: Event[]) {
+  const events = group.slice().sort(eventOrder);
+  const tags = events.filter((event): event is TagEvent => event.kind === "tag");
+  if (tags.length === 0) {
+    // No usable original tag document: never guess a bag from the number.
+    return { parcels: [] as Parcel[], decisions: events.map(event =>
+      report(event, "unresolved", "original tag absent")) };
+  }
+  if (tags.length === 1) {
+    const root = resolveRoot(tags[0], events);
+    const decisions = [...root.decisions];
+    for (const event of events) {
+      if (event.kind !== "tag" && !root.touched.has(event)) {
+        decisions.push(report(event, "unresolved", "no accepted predecessor", identityOf(tags[0])));
+      }
+    }
+    return { parcels: [root.parcel], decisions };
+  }
+  // The same printed number was issued by distinct shifts (or documents):
+  // resolve every original tag as its own box and keep each chain separate.
+  const parcels: Parcel[] = [];
+  const decisions: Outcome[] = [];
+  const claimed = new Set<ChildEvent>();
+  for (const tag of tags) {
+    const root = resolveRoot(tag, events, claimed);
+    for (const event of root.touched) claimed.add(event);
+    parcels.push(root.parcel);
+    decisions.push(...root.decisions);
   }
   for (const event of events) {
-    if (event.kind !== "tag" && !visited.has(event)) {
+    if (event.kind !== "tag" && !claimed.has(event)) {
       decisions.push(report(event, "unresolved", "no accepted predecessor"));
     }
   }
-  return { parcel, decisions };
+  parcels.sort((a, b) => compareBagIdentity(a, b));
+  return { parcels, decisions };
 }
 
 export function ledger(events: Event[]) {
@@ -134,8 +192,8 @@ export function ledger(events: Event[]) {
   const parcels: Parcel[] = [];
   const decisions: Outcome[] = [];
   for (const ticket of [...groups.keys()].sort(sorted)) {
-    const result = interpret(groups.get(ticket)!);
-    if (result.parcel) parcels.push(result.parcel);
+    const result = interpretGroup(groups.get(ticket)!);
+    parcels.push(...result.parcels);
     decisions.push(...result.decisions);
   }
   return { parcels, decisions };
